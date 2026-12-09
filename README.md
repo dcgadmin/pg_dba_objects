@@ -28,21 +28,24 @@ We built a custom tracking system that brings Oracle's `DBA_OBJECTS` experience 
 
 ### How it works:
 
-1.  **Initial population**: We scan existing objects and load them into a tracking table.
-2.  **Event triggers**: These automatically capture DDL operations (CREATE, ALTER, DROP) as they happen.
-3.  **Real-time updates**: Every change updates the tracker with timestamps as `last_ddl_time` and operation types.
+1.  **Initial population**: `populate_existing_objects()` scans the catalog and loads every schema / table / view / mview / sequence / index / function / procedure / aggregate / type / domain into the tracker.
+2.  **Event triggers**: Three triggers (`ddl_command_start`, `ddl_command_end`, `sql_drop`) fire on every DDL. They (a) upsert the current state into `dba_objects_tracker`, and (b) append a full audit row to `dba_objects_history` — including the SQL text that was run.
+3.  **Audit trail**: Every DDL event is preserved in `dba_objects_history` with the actual command text, the role that ran it, the application_name, client IP, backend PID, and transaction id.
 
 ### What you can track:
 
-*   Tables, views, and materialized views
-*   Indexes and sequences
-*   Functions and procedures
-*   Schemas and custom types
-*   An object's creation time, last DDL time, and status
+*   **Current state** via `dba_objects` — tables, views, materialized views, indexes, sequences, functions, procedures, aggregates, schemas, types, domains, policies, statistics, foreign tables, publications, subscriptions (anything the engine emits through event triggers).
+*   **Full change history** via `dba_objects_changes` — every CREATE / ALTER / DROP / COMMENT / GRANT since install, with:
+    *   `command_text` — the actual SQL that was executed
+    *   `executed_by`, `session_user`, `application_name`, `client_addr`, `backend_pid`, `transaction_id`
+    *   `event_time` (millisecond resolution via `clock_timestamp()`)
+*   **Creation vs last modification** — `created_date` is set on first CREATE and *preserved* across `CREATE OR REPLACE`; `last_ddl_time` moves on every change.
+*   **Renames** are detected by OID and update the existing row in place (no ghost under the old name).
 
 ### What you cannot track:
 
-*   Dependencies-based object validity.
+*   Dependency-driven invalidity (Postgres doesn't expose this the way Oracle does).
+*   Per-row DML (this is a *schema* tracker; use pgaudit or a trigger-based audit for data changes).
 
 ## Why This Matters
 
@@ -63,24 +66,66 @@ That’s where we’ve stepped in. We’ve built an enhanced wrapper that brings
 
 ## Usage
 
-To use this tool, simply run the `dba_object_event_trigger.sql` script in your PostgreSQL database. This will create the necessary schema, tables, functions, and event triggers.
+Run the installer against a role with event-trigger privilege (normally a superuser):
 
-You can run the script using the `psql` command-line tool:
 ```bash
-psql -U your_username -d your_database -f dba_object_event_trigger.sql
+psql -U postgres -d your_database -f dba_object_event_trigger.sql
 ```
 
-To populate the tracker with existing objects, run the following function:
+Seed the tracker from the existing catalog:
 
 ```sql
-SELECT populate_existing_objects(true); -- 'true' truncates the table before populating
+SELECT dba_objects_pg.populate_existing_objects(true);  -- true = truncate first
 ```
 
-After Populate and installation, you can query the `dba_objects` view to see the tracked objects:
+Current state (Oracle-ish DBA_OBJECTS):
 
 ```sql
 SELECT * FROM dba_objects_pg.dba_objects;
 ```
+
+Change history (the new audit trail):
+
+```sql
+SELECT event_time, command_tag, schema_name, object_name,
+       command_text, executed_by, application_name
+  FROM dba_objects_pg.dba_objects_changes
+ WHERE event_time > now() - interval '1 day'
+ ORDER BY event_time DESC;
+```
+
+### Replaying a deployment
+
+`dba_objects_history` is per-event (one row per object touched); for a clean deployment replay you want one row per *command*. The `ddl_deployed` view groups events by `command_id` — a UUID generated once per `ddl_command_start` and stamped on every history row that command produces — and the `search_ddl()` function wraps it with filters.
+
+Each DDL inside a `BEGIN ... COMMIT` gets its own `last_ddl_time` and its own `command_id`, so 100 statements in one transaction give you 100 rows, not 1.
+
+```sql
+-- Everything deployed in the last day, in order
+SELECT * FROM dba_objects_pg.search_ddl();
+
+-- Last week's deployments touching the 'app' schema
+SELECT * FROM dba_objects_pg.search_ddl(
+    p_since  => interval '7 days',
+    p_schema => 'app'
+);
+
+-- Only CREATE TABLE statements by a specific deployment user
+SELECT * FROM dba_objects_pg.search_ddl(
+    p_since => interval '1 day',
+    p_tag   => 'CREATE TABLE',
+    p_actor => 'deploy_bot'
+);
+
+-- Regenerate a .sql file for the last hour's deployment
+\copy (SELECT command_text || E';' FROM dba_objects_pg.search_ddl(p_since => interval '1 hour')) TO '/tmp/replay.sql'
+```
+
+**Caveat on `command_text`:** PostgreSQL's `current_query()` returns the top-level statement being executed by the backend. If a client sends 100 DDLs as a single multi-statement `PQexec` batch, every event trigger inside that batch sees the whole batch as `current_query()` — so all 100 rows share the same `command_text`. Standard `psql -f file.sql` sends each `;`-terminated statement on its own, so each gets its own text (this is what we tested). Inside a `DO $$ ... END $$` block, `command_text` is the DO wrapper, not the inner statement — which is what you need anyway to replay it.
+
+### Running on managed Postgres (Aiven, RDS, Cloud SQL)
+
+`CREATE EVENT TRIGGER` requires a true superuser. On **Aiven**, `avnadmin` is not superuser and the `aiven_extras` extension does not expose an event-trigger helper — the trigger half of this script will fail with `permission denied to create event trigger`. The tracker tables, history table, and `populate_existing_objects()` still install fine. You can then run `SELECT dba_objects_pg.populate_existing_objects(true);` on a schedule as a degraded "snapshot" mode (you'll see current state, but you won't see per-command history). The same caveat applies to any managed Postgres that doesn't expose superuser.
 
 
 ## Usage Examples
@@ -167,4 +212,18 @@ Here are some examples of how the `dba_objects` view tracks DDL changes.
     $$ LANGUAGE plpgsql;
     ```
 
-    Querying the `dba_objects` view again will show the `last_ddl_operation` as `CREATE FUNCTION` (since `CREATE OR REPLACE` is used) and an updated `last_ddl_time`.
+    Querying the `dba_objects` view again will show the `last_ddl_operation` as `CREATE FUNCTION` (since `CREATE OR REPLACE` is used) and an updated `last_ddl_time`. `created_date` stays at the original creation time.
+
+### Seeing the exact SQL that ran
+
+```sql
+SELECT event_time, executed_by, application_name, command_text
+  FROM dba_objects_pg.dba_objects_changes
+ WHERE schema_name = 'app' AND object_name = 'employees'
+ ORDER BY event_time;
+```
+
+| event_time | executed_by | application_name | command_text |
+| :--- | :--- | :--- | :--- |
+| 2026-12-09 06:58:23 | postgres | regression_v2 | CREATE TABLE app.employees (id serial PRIMARY KEY, name text); |
+| 2026-12-09 06:58:23 | postgres | regression_v2 | ALTER TABLE app.employees ADD COLUMN salary numeric; |
